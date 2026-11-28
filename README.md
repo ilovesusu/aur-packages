@@ -12,6 +12,7 @@ Automated with GitHub Actions to poll upstream releases hourly, bump versions, a
 | :--- | :--- | :--- | :--- |
 | **`g502-hub`** | [Ahmedxsaad/g502-hub](https://github.com/Ahmedxsaad/g502-hub) | [![AUR version](https://img.shields.io/aur/version/g502-hub)](https://aur.archlinux.org/packages/g502-hub) | `upstream_packaging` |
 | **`yunting`** | [nephelesound/yunting](https://github.com/nephelesound/yunting) | [![AUR version](https://img.shields.io/aur/version/yunting)](https://aur.archlinux.org/packages/yunting) | `bump_pkgver` |
+| **`alphallama-cuda-bin`** | [AlphaChat-dotcom/alphallama](https://github.com/AlphaChat-dotcom/alphallama) | [![AUR version](https://img.shields.io/aur/version/alphallama-cuda-bin)](https://aur.archlinux.org/packages/alphallama-cuda-bin) | `bump_pkgver` (`sha256_asset`) |
 
 ---
 
@@ -21,7 +22,7 @@ Automated with GitHub Actions to poll upstream releases hourly, bump versions, a
 2. **Detection**: `scripts/sync.py` checks the latest release tag on GitHub and compares it with AUR RPC (`v5`).
 3. **Packaging**:
    - `upstream_packaging`: Pulls upstream's `packaging/aur/` directly (guaranteeing 100% byte-for-byte compliance for packages with strict validation).
-   - `bump_pkgver`: Updates `pkgver`, resets `pkgrel=1`, and generates `.SRCINFO`.
+   - `bump_pkgver`: Updates `pkgver`, resets `pkgrel=1`, optionally refreshes `sha256sums` from an upstream release `sha256_asset`, and generates `.SRCINFO`.
 4. **Publish**: Pushes to `ssh://aur@aur.archlinux.org/<pkgname>.git` using the repository's `AUR_SSH_PRIVATE_KEY` secret.
 5. **Sync Back**: Commits updated `PKGBUILD` and `.SRCINFO` back to this GitHub repository.
 

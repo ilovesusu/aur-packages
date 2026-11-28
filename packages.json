@@ -14,5 +14,13 @@
     "contributor": "ilovesusu (Joy Jasper) <0x73757375@gmail.com>",
     "strategy": "bump_pkgver",
     "tag_prefix": "v"
+  },
+  {
+    "name": "alphallama-cuda-bin",
+    "upstream": "AlphaChat-dotcom/alphallama",
+    "maintainer": "Joy Jasper <0x73757375@gmail.com>",
+    "strategy": "bump_pkgver",
+    "tag_prefix": "v",
+    "sha256_asset": "alphallama-v2-linux-x64-cuda12.tar.zst.sha256"
   }
 ]

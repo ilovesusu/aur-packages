@@ -98,8 +98,23 @@ def sync_upstream_packaging(pkg: dict, new_ver: str, tag_name: str, pkg_dir: str
         f.write(raw_srcinfo)
 
 
+def fetch_release_sha256(upstream: str, tag_name: str, asset_name: str) -> str:
+    """Downloads a .sha256 asset from GitHub Releases and extracts the 64-hex digest"""
+    url = f"https://github.com/{upstream}/releases/download/{tag_name}/{asset_name}"
+    req = urllib.request.Request(url, headers={"User-Agent": "aur-packages-sync"})
+    token = os.environ.get("GITHUB_TOKEN")
+    if token:
+        req.add_header("Authorization", f"Bearer {token}")
+    with urllib.request.urlopen(req, timeout=20) as resp:
+        text = resp.read().decode("utf-8").strip()
+    m = re.search(r'\b([0-9a-fA-F]{64})\b', text)
+    if not m:
+        raise ValueError(f"No valid SHA-256 digest found in {url}: {text!r}")
+    return m.group(1).lower()
+
+
 def sync_bump_pkgver(pkg: dict, new_ver: str, tag_name: str, pkg_dir: str) -> None:
-    """Standard strategy: bump pkgver, reset pkgrel=1, and update .SRCINFO"""
+    """Standard strategy: bump pkgver, reset pkgrel=1, optionally refresh sha256sums, and update .SRCINFO"""
     pkgbuild_path = os.path.join(pkg_dir, "PKGBUILD")
     srcinfo_path = os.path.join(pkg_dir, ".SRCINFO")
 
@@ -109,9 +124,26 @@ def sync_bump_pkgver(pkg: dict, new_ver: str, tag_name: str, pkg_dir: str) -> No
     with open(pkgbuild_path, "r", encoding="utf-8") as f:
         pkgbuild = f.read()
 
+    old_ver_match = re.search(r'(?m)^pkgver=([^\n]+)', pkgbuild)
+    old_ver = old_ver_match.group(1).strip() if old_ver_match else None
+
+    new_sha256: Optional[str] = None
+    sha256_asset = pkg.get("sha256_asset")
+    if sha256_asset:
+        resolved_asset = sha256_asset.format(version=new_ver, tag=tag_name)
+        new_sha256 = fetch_release_sha256(pkg["upstream"], tag_name, resolved_asset)
+        print(f"    SHA256:    {new_sha256} (from {resolved_asset})")
+
     # Update pkgver and reset pkgrel to 1
-    pkgbuild = re.sub(r'(\bpkgver=)[^\n]+', rf'\g<1>{new_ver}', pkgbuild)
-    pkgbuild = re.sub(r'(\bpkgrel=)[^\n]+', r'\g<1>1', pkgbuild)
+    pkgbuild = re.sub(r'(?m)^(pkgver=)[^\n]+', rf'\g<1>{new_ver}', pkgbuild)
+    pkgbuild = re.sub(r'(?m)^(pkgrel=)[^\n]+', r'\g<1>1', pkgbuild)
+    if new_sha256:
+        pkgbuild = re.sub(
+            r"(sha256sums=\(\s*['\"]?)[0-9a-fA-F]{64}(['\"]?)",
+            rf"\g<1>{new_sha256}\g<2>",
+            pkgbuild,
+            count=1,
+        )
 
     with open(pkgbuild_path, "w", encoding="utf-8") as f:
         f.write(pkgbuild)
@@ -140,6 +172,19 @@ def sync_bump_pkgver(pkg: dict, new_ver: str, tag_name: str, pkg_dir: str) -> No
         srcinfo = re.sub(r'(\bpkgver\s*=\s*)[^\n]+', rf'\g<1>{new_ver}', srcinfo)
         srcinfo = re.sub(r'(\bpkgrel\s*=\s*)[^\n]+', r'\g<1>1', srcinfo)
         srcinfo = re.sub(r'(#tag=v?)[0-9a-zA-Z._-]+', rf'\g<1>{new_ver}', srcinfo)
+        if old_ver and old_ver != new_ver:
+            srcinfo = re.sub(
+                r'(?m)^(\tsource\s*=\s*.*)$',
+                lambda m: m.group(1).replace(old_ver, new_ver),
+                srcinfo,
+            )
+        if new_sha256:
+            srcinfo = re.sub(
+                r'(?m)^(\tsha256sums\s*=\s*)[0-9a-fA-F]{64}$',
+                rf'\g<1>{new_sha256}',
+                srcinfo,
+                count=1,
+            )
         with open(srcinfo_path, "w", encoding="utf-8") as f:
             f.write(srcinfo)
 
@@ -197,7 +242,7 @@ def push_to_aur(pkgname: str, new_ver: str, pkg_dir: str, ssh_key: Optional[str]
         print(f"[^] Pushing update ({new_ver}) to AUR ({pkgname})...")
         try:
             subprocess.run(
-                ["git", "push", "origin", "master"],
+                ["git", "push", "origin", "HEAD:master"],
                 cwd=clone_dir,
                 env=env,
                 check=True,
