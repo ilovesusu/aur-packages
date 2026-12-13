@@ -98,19 +98,41 @@ def sync_upstream_packaging(pkg: dict, new_ver: str, tag_name: str, pkg_dir: str
         f.write(raw_srcinfo)
 
 
-def fetch_release_sha256(upstream: str, tag_name: str, asset_name: str) -> str:
-    """Downloads a .sha256 asset from GitHub Releases and extracts the 64-hex digest"""
-    url = f"https://github.com/{upstream}/releases/download/{tag_name}/{asset_name}"
+def _fetch_text(url: str) -> str:
     req = urllib.request.Request(url, headers={"User-Agent": "aur-packages-sync"})
     token = os.environ.get("GITHUB_TOKEN")
     if token:
         req.add_header("Authorization", f"Bearer {token}")
     with urllib.request.urlopen(req, timeout=20) as resp:
-        text = resp.read().decode("utf-8").strip()
+        return resp.read().decode("utf-8")
+
+
+def fetch_release_sha256(upstream: str, tag_name: str, asset_name: str) -> str:
+    """Downloads a .sha256 asset from GitHub Releases and extracts the 64-hex digest"""
+    url = f"https://github.com/{upstream}/releases/download/{tag_name}/{asset_name}"
+    text = _fetch_text(url).strip()
     m = re.search(r'\b([0-9a-fA-F]{64})\b', text)
     if not m:
         raise ValueError(f"No valid SHA-256 digest found in {url}: {text!r}")
     return m.group(1).lower()
+
+
+def fetch_release_sha256sums_manifest(upstream: str, tag_name: str, asset_name: str) -> Dict[str, str]:
+    """Downloads a SHA256SUMS manifest from GitHub Releases and returns {filename: sha256}"""
+    url = f"https://github.com/{upstream}/releases/download/{tag_name}/{asset_name}"
+    text = _fetch_text(url)
+    manifest: Dict[str, str] = {}
+    for line in text.splitlines():
+        m = re.match(r'^\s*([0-9a-fA-F]{64})\s+\*?(.+?)\s*$', line)
+        if not m:
+            continue
+        digest = m.group(1).lower()
+        filename = m.group(2)
+        manifest[filename] = digest
+        manifest[os.path.basename(filename)] = digest
+    if not manifest:
+        raise ValueError(f"No valid SHA-256 entries found in {url}")
+    return manifest
 
 
 def sync_bump_pkgver(pkg: dict, new_ver: str, tag_name: str, pkg_dir: str) -> None:
@@ -134,6 +156,22 @@ def sync_bump_pkgver(pkg: dict, new_ver: str, tag_name: str, pkg_dir: str) -> No
         new_sha256 = fetch_release_sha256(pkg["upstream"], tag_name, resolved_asset)
         print(f"    SHA256:    {new_sha256} (from {resolved_asset})")
 
+    arch_sha256s: Dict[str, str] = {}
+    sha256sums_asset = pkg.get("sha256sums_asset")
+    arch_assets = pkg.get("arch_assets")
+    if sha256sums_asset and arch_assets:
+        resolved_manifest = sha256sums_asset.format(version=new_ver, tag=tag_name)
+        manifest = fetch_release_sha256sums_manifest(pkg["upstream"], tag_name, resolved_manifest)
+        for arch, tmpl in arch_assets.items():
+            target_asset = tmpl.format(version=new_ver, tag=tag_name)
+            digest = manifest.get(target_asset) or manifest.get(os.path.basename(target_asset))
+            if not digest:
+                raise ValueError(
+                    f"Asset '{target_asset}' not found in {resolved_manifest} for {pkg['name']} ({arch})"
+                )
+            arch_sha256s[arch] = digest
+            print(f"    SHA256 ({arch}): {digest} (from {resolved_manifest}:{target_asset})")
+
     # Update pkgver and reset pkgrel to 1
     pkgbuild = re.sub(r'(?m)^(pkgver=)[^\n]+', rf'\g<1>{new_ver}', pkgbuild)
     pkgbuild = re.sub(r'(?m)^(pkgrel=)[^\n]+', r'\g<1>1', pkgbuild)
@@ -144,6 +182,17 @@ def sync_bump_pkgver(pkg: dict, new_ver: str, tag_name: str, pkg_dir: str) -> No
             pkgbuild,
             count=1,
         )
+    for arch, digest in arch_sha256s.items():
+        pkgbuild, count = re.subn(
+            rf"(sha256sums_{re.escape(arch)}=\(\s*['\"]?)[0-9a-fA-F]{{64}}(['\"]?)",
+            rf"\g<1>{digest}\g<2>",
+            pkgbuild,
+            count=1,
+        )
+        if count != 1:
+            raise ValueError(
+                f"Expected to update 1 sha256sums_{arch} entry in {pkgbuild_path}, updated {count}"
+            )
 
     with open(pkgbuild_path, "w", encoding="utf-8") as f:
         f.write(pkgbuild)
@@ -174,7 +223,7 @@ def sync_bump_pkgver(pkg: dict, new_ver: str, tag_name: str, pkg_dir: str) -> No
         srcinfo = re.sub(r'(#tag=v?)[0-9a-zA-Z._-]+', rf'\g<1>{new_ver}', srcinfo)
         if old_ver and old_ver != new_ver:
             srcinfo = re.sub(
-                r'(?m)^(\tsource\s*=\s*.*)$',
+                r'(?m)^(\tsource(?:_[A-Za-z0-9_]+)?\s*=\s*.*)$',
                 lambda m: m.group(1).replace(old_ver, new_ver),
                 srcinfo,
             )
@@ -185,6 +234,17 @@ def sync_bump_pkgver(pkg: dict, new_ver: str, tag_name: str, pkg_dir: str) -> No
                 srcinfo,
                 count=1,
             )
+        for arch, digest in arch_sha256s.items():
+            srcinfo, count = re.subn(
+                rf'(?m)^(\tsha256sums_{re.escape(arch)}\s*=\s*)[0-9a-fA-F]{{64}}$',
+                rf'\g<1>{digest}',
+                srcinfo,
+                count=1,
+            )
+            if count != 1:
+                raise ValueError(
+                    f"Expected to update 1 sha256sums_{arch} entry in {srcinfo_path}, updated {count}"
+                )
         with open(srcinfo_path, "w", encoding="utf-8") as f:
             f.write(srcinfo)
 
@@ -274,7 +334,10 @@ def main():
         packages: List[dict] = json.load(f)
 
     if args.package:
-        packages = [p for p in packages if p["name"] == args.package]
+        packages = [
+            p for p in packages
+            if p["name"] == args.package or p.get("dir") == args.package
+        ]
         if not packages:
             print(f"Error: Package '{args.package}' not found in packages.json.")
             sys.exit(1)
@@ -290,7 +353,7 @@ def main():
         upstream = pkg["upstream"]
         prefix = pkg.get("tag_prefix", "v")
         strategy = pkg.get("strategy", "bump_pkgver")
-        pkg_dir = os.path.join(ROOT_DIR, name)
+        pkg_dir = os.path.join(ROOT_DIR, pkg.get("dir", name))
 
         if not os.path.exists(pkg_dir):
             os.makedirs(pkg_dir, exist_ok=True)
